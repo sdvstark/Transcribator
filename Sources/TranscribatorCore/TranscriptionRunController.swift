@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Observation
 
@@ -29,6 +30,7 @@ public struct RunIssue: Identifiable {
     public let id = UUID()
     public let filename: String
     public let reason: String
+    public let technicalDetails: String?
 }
 
 public struct ExportOptions: OptionSet, Sendable {
@@ -42,7 +44,7 @@ public struct ExportOptions: OptionSet, Sendable {
 
 @MainActor
 @Observable
-public final class TranscriptionRun {
+public final class TranscriptionRunController {
     public enum Phase {
         case idle, running, finished, failed, stopped
     }
@@ -55,7 +57,7 @@ public final class TranscriptionRun {
     public private(set) var waitingForWeights = false
     public private(set) var isStopping = false
     public private(set) var issues: [RunIssue] = []
-    public private(set) var resultFolder: URL?
+    public private(set) var lastRunOutputFolder: URL?
     public private(set) var outputFolderOverride: URL?
     public var model: WhisperModel = .turbo
     public var exports: ExportOptions = .perFile
@@ -78,7 +80,7 @@ public final class TranscriptionRun {
 
     public var canStart: Bool {
         guard phase != .running, let source, !source.files.isEmpty else { return false }
-        return !source.isBatch || !exports.isEmpty
+        return model.supports(languageCode: languageCode) && (!source.isBatch || !exports.isEmpty)
     }
 
     public func selectFile(_ url: URL) throws {
@@ -169,7 +171,7 @@ public final class TranscriptionRun {
                 if selectedExports.contains(.perFile) {
                     do {
                         try save(transcript, as: file.deletingPathExtension().lastPathComponent, in: outputFolder)
-                        resultFolder = outputFolder
+                        lastRunOutputFolder = outputFolder
                     } catch {
                         appendIssue(for: file, error: error)
                     }
@@ -185,12 +187,12 @@ public final class TranscriptionRun {
             let basename = stopped ? "Расшифровки (частичный)" : "Расшифровки"
             do {
                 try save(sections.joined(separator: "\n\n") + "\n", as: basename, in: outputFolder)
-                resultFolder = outputFolder
+                lastRunOutputFolder = outputFolder
             } catch {
                 appendIssue(for: outputFolder.appending(path: "\(basename).txt"), error: error)
             }
         }
-        phase = stopped ? .stopped : (resultFolder == nil ? .failed : .finished)
+        phase = stopped ? .stopped : (lastRunOutputFolder == nil ? .failed : .finished)
     }
 
     private func reset() {
@@ -198,19 +200,28 @@ public final class TranscriptionRun {
         completedCount = 0
         processedCount = 0
         issues = []
-        resultFolder = nil
+        lastRunOutputFolder = nil
     }
 
     private func appendIssue(for file: URL, error: any Error) {
-        issues.append(RunIssue(filename: file.lastPathComponent, reason: error.localizedDescription))
+        issues.append(RunIssue(
+            filename: file.lastPathComponent,
+            reason: error.localizedDescription,
+            technicalDetails: (error as? WhisperError)?.technicalDetails
+        ))
     }
 
     private func save(_ text: String, as basename: String, in folder: URL) throws {
         let data = Data(text.utf8)
+        let filenameLimit = pathconf(folder.path, _PC_NAME_MAX)
+        var stem = basename
         var number = 1
         while true {
-            let name = number == 1 ? basename : "\(basename) (\(number))"
-            let file = folder.appending(path: "\(name).txt", directoryHint: .notDirectory)
+            let suffix = number == 1 ? ".txt" : " (\(number)).txt"
+            while filenameLimit > 0, !stem.isEmpty, stem.utf8.count + suffix.utf8.count > filenameLimit {
+                stem.removeLast()
+            }
+            let file = folder.appending(path: stem + suffix, directoryHint: .notDirectory)
             do {
                 try data.write(to: file, options: .withoutOverwriting)
                 return

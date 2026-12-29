@@ -27,9 +27,14 @@ public struct WhisperCLI: Whisper {
     }
 
     public func needsWeights(for model: WhisperModel) -> Bool {
-        let filename = model == .turbo ? "large-v3-turbo.pt" : "small.pt"
-        let file = modelFolder.appending(path: filename, directoryHint: .notDirectory)
-        return !FileManager.default.isReadableFile(atPath: file.path)
+        // Whisper writes directly to the cached checkpoint, so an interrupted download can leave a short file.
+        let checkpoint = switch model {
+        case .turbo: (filename: "large-v3-turbo.pt", bytes: 1_617_941_637)
+        case .small: (filename: "small.pt", bytes: 483_617_219)
+        }
+        let file = modelFolder.appending(path: checkpoint.filename, directoryHint: .notDirectory)
+        let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .isReadableKey])
+        return values?.isRegularFile != true || values?.isReadable != true || values?.fileSize != checkpoint.bytes
     }
 
     public func transcribe(_ file: URL, settings: WhisperSettings) async throws -> String {
@@ -71,40 +76,42 @@ public struct WhisperCLI: Whisper {
 
         let status = try await WhisperProcess(process).run()
         let transcript = scratch.appending(path: file.deletingPathExtension().lastPathComponent + ".txt")
-        if status == 0, FileManager.default.fileExists(atPath: transcript.path) {
+        let diagnostic = diagnostic(from: log, for: file)
+        if status == 0, !diagnostic.skipped, FileManager.default.fileExists(atPath: transcript.path) {
             return try String(contentsOf: transcript, encoding: .utf8)
         }
 
-        throw WhisperError.transcriptionFailed(status, diagnostic(from: log, for: file))
+        throw WhisperError.transcriptionFailed(status, diagnostic.detail)
     }
 
     private func findExecutable(_ name: String) throws -> URL {
         for path in searchPaths {
             let executable = URL(fileURLWithPath: path, isDirectory: true).appending(path: name)
+            let resolved = executable.resolvingSymlinksInPath()
+            let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey])
             if FileManager.default.isExecutableFile(atPath: executable.path),
-               !executable.hasDirectoryPath {
+               values?.isRegularFile == true {
                 return executable
             }
         }
         throw WhisperError.missingDependency(name)
     }
 
-    private func diagnostic(from log: URL, for file: URL) -> String {
-        guard let handle = try? FileHandle(forReadingFrom: log) else { return "" }
+    private func diagnostic(from log: URL, for file: URL) -> (skipped: Bool, detail: String) {
+        guard let handle = try? FileHandle(forReadingFrom: log) else { return (false, "") }
         defer { try? handle.close() }
 
-        guard let size = try? handle.seekToEnd() else { return "" }
+        guard let size = try? handle.seekToEnd() else { return (false, "") }
         let tailSize: UInt64 = 8192
         do {
             try handle.seek(toOffset: size > tailSize ? size - tailSize : 0)
             let text = String(decoding: try handle.read(upToCount: Int(tailSize)) ?? Data(), as: UTF8.self)
-            let marker = "Skipping \(file.path) due to "
-            let detail = text.range(of: marker, options: .backwards)
-                .map { text[$0.upperBound...] } ?? text[...]
+            let skipped = text.range(of: "Skipping \(file.path) due to ", options: .backwards)
+            let detail = skipped.map { text[$0.upperBound...] } ?? text[...]
             let lines = detail.split(whereSeparator: \.isNewline).suffix(6).joined(separator: "\n")
-            return String(lines.suffix(1600))
+            return (skipped != nil, String(lines.suffix(1600)))
         } catch {
-            return ""
+            return (false, "")
         }
     }
 }
@@ -143,7 +150,7 @@ private final class WhisperProcess {
     }
 }
 
-private enum WhisperError: LocalizedError {
+enum WhisperError: LocalizedError {
     case missingDependency(String)
     case transcriptionFailed(Int32, String)
 
@@ -152,10 +159,23 @@ private enum WhisperError: LocalizedError {
         case .missingDependency(let name):
             return "Не удалось найти \(name). Проверьте локальную установку Whisper и FFmpeg."
         case .transcriptionFailed(let status, let detail):
-            let message = status == 0
-                ? "Whisper не создал TXT для этой записи."
+            if detail.contains("Failed to load audio") {
+                return "FFmpeg не смог прочитать звуковую дорожку."
+            }
+            if detail.contains("No space left on device") {
+                return "На диске недостаточно места для расшифровки."
+            }
+            if detail.contains("urllib.error.") || detail.contains("checksum does not match") {
+                return "Whisper не смог загрузить веса модели."
+            }
+            return status == 0
+                ? "Whisper не создал готовый TXT для этой записи."
                 : "Whisper завершился с кодом \(status)."
-            return detail.isEmpty ? message : "\(message)\n\(detail)"
         }
+    }
+
+    var technicalDetails: String? {
+        guard case .transcriptionFailed(_, let detail) = self, !detail.isEmpty else { return nil }
+        return detail
     }
 }

@@ -4,6 +4,11 @@ public enum WhisperModel: String, CaseIterable, Identifiable, Sendable {
     case turbo, small
 
     public var id: String { rawValue }
+
+    public func supports(languageCode: String?) -> Bool {
+        // Small has the original 99 language tokens. The turbo checkpoint also has Cantonese.
+        self != .small || languageCode != "yue"
+    }
 }
 
 public struct WhisperSettings: Equatable, Sendable {

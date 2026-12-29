@@ -17,7 +17,7 @@ struct TranscribatorApp: App {
 
 @MainActor
 final class TranscribatorDelegate: NSObject, NSApplicationDelegate {
-    let run = TranscriptionRun(whisper: WhisperCLI())
+    let run = TranscriptionRunController(whisper: WhisperCLI())
     private var activeRun: Task<Void, Never>?
 
     func start() {
@@ -41,7 +41,7 @@ final class TranscribatorDelegate: NSObject, NSApplicationDelegate {
 }
 
 struct RunView: View {
-    @Bindable var run: TranscriptionRun
+    @Bindable var run: TranscriptionRunController
     let start: () -> Void
     @State private var alertMessage = ""
     @State private var showingAlert = false
@@ -107,7 +107,7 @@ struct RunView: View {
                 LabeledContent("Язык") {
                     Picker("Язык", selection: $run.languageCode) {
                         Text("Авто").tag(nil as String?)
-                        ForEach(WhisperLanguage.options) { language in
+                        ForEach(TranscriptionLanguage.options) { language in
                             Text(language.name).tag(Optional(language.code))
                         }
                     }
@@ -122,6 +122,11 @@ struct RunView: View {
                     }
                     .labelsHidden()
                     .frame(width: 175)
+                }
+                if !run.model.supports(languageCode: run.languageCode) {
+                    Text("Кантонский язык доступен с моделью turbo.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
             }
             Divider()
@@ -166,7 +171,7 @@ struct RunView: View {
                 Text(run.canStart ? "Готово к запуску" : "Ожидание")
                     .foregroundStyle(.secondary)
             } else {
-                Label(statusTitle, systemImage: statusIcon).font(.title3.weight(.medium))
+                Label(phasePresentation.title, systemImage: phasePresentation.symbol).font(.title3.weight(.medium))
                 if let source = run.source, !source.files.isEmpty {
                     ProgressView(value: Double(run.processedCount), total: Double(source.files.count))
                         .accessibilityLabel("Обработано файлов")
@@ -180,7 +185,7 @@ struct RunView: View {
                         .help(current.path)
                 }
                 if run.waitingForWeights && !run.isStopping {
-                    Label("Whisper загружает веса модели при первом использовании.", systemImage: "arrow.down.circle")
+                    Label("Первое использование модели включает загрузку её весов.", systemImage: "arrow.down.circle")
                         .foregroundStyle(.secondary)
                         .font(.callout)
                 }
@@ -195,6 +200,14 @@ struct RunView: View {
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
+                        if let details = issue.technicalDetails {
+                            DisclosureGroup("Диагностика Whisper") {
+                                Text(details)
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -207,7 +220,7 @@ struct RunView: View {
             Button(action: openResults) {
                 Label("Открыть папку результатов", systemImage: "folder")
             }
-            .disabled(run.resultFolder == nil)
+            .disabled(run.lastRunOutputFolder == nil)
             Spacer()
             if run.phase == .running {
                 Button("Остановить", action: run.stop)
@@ -221,23 +234,14 @@ struct RunView: View {
         }
     }
 
-    private var statusTitle: String {
+    private var phasePresentation: (title: String, symbol: String) {
         switch run.phase {
-        case .idle: "Ожидание"
-        case .running: run.isStopping ? "Остановка…" : "В работе"
-        case .finished: run.issues.isEmpty ? "Готово" : "Завершено с ошибками"
-        case .failed: "Не удалось завершить обработку"
-        case .stopped: "Остановлено"
-        }
-    }
-
-    private var statusIcon: String {
-        switch run.phase {
-        case .idle: "circle"
-        case .running: "waveform"
-        case .finished: run.issues.isEmpty ? "checkmark.circle" : "exclamationmark.circle"
-        case .failed: "exclamationmark.circle"
-        case .stopped: "stop.circle"
+        case .idle: ("Ожидание", "circle")
+        case .running: (run.isStopping ? "Остановка…" : "В работе", "waveform")
+        case .finished:
+            run.issues.isEmpty ? ("Готово", "checkmark.circle") : ("Завершено с ошибками", "exclamationmark.circle")
+        case .failed: ("Не удалось завершить обработку", "exclamationmark.circle")
+        case .stopped: ("Остановлено", "stop.circle")
         }
     }
 
@@ -286,7 +290,7 @@ struct RunView: View {
     }
 
     private func openResults() {
-        guard let folder = run.resultFolder else { return }
+        guard let folder = run.lastRunOutputFolder else { return }
         if !NSWorkspace.shared.open(folder) {
             notify("Не удалось открыть папку \(folder.path).")
         }
@@ -298,7 +302,7 @@ struct RunView: View {
     }
 }
 
-private struct WhisperLanguage: Identifiable {
+private struct TranscriptionLanguage: Identifiable {
     let code: String
     let name: String
 

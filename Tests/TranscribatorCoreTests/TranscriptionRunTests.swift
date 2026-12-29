@@ -9,7 +9,7 @@ struct TranscriptionRunTests {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let source = try fixture.mediaFile(filename)
-        let run = TranscriptionRun(whisper: fixture.whisper, preferences: fixture.preferences)
+        let run = TranscriptionRunController(whisper: fixture.whisper, preferences: fixture.preferences)
 
         try run.selectFile(source)
         #expect(run.source?.files == [source])
@@ -28,6 +28,22 @@ struct TranscriptionRunTests {
     }
 
     @Test
+    func aRepeatedRunFitsTheNumberWithinTheFilenameLimit() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let stem = String(repeating: "a", count: 251)
+        let file = try fixture.mediaFile(stem + ".wav")
+        let run = TranscriptionRunController(whisper: fixture.whisper, preferences: fixture.preferences)
+        try run.selectFile(file)
+        await run.start()
+        fixture.whisper.transcribeFile = { _, _ in "Повторная расшифровка\n" }
+        await run.start()
+        #expect(run.phase == .finished)
+        #expect(fixture.exists("Transcripts/\(stem).txt"))
+        #expect(try fixture.read("Transcripts/\(stem.prefix(247)) (2).txt") == "Повторная расшифровка\n")
+    }
+
+    @Test
     func batchWritesSuccessfulTopLevelMediaDespiteAFileFailure() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
@@ -37,7 +53,7 @@ struct TranscriptionRunTests {
         _ = try fixture.mediaFile("03-session.mov")
         _ = try fixture.mediaFile("hidden.mp4/nested.mp4")
         _ = try fixture.mediaFile("notes.md")
-        let run = TranscriptionRun(whisper: fixture.whisper, preferences: fixture.preferences)
+        let run = TranscriptionRunController(whisper: fixture.whisper, preferences: fixture.preferences)
         fixture.whisper.transcribeFile = { [weak run] url, _ in
             #expect(run?.currentFile == url)
             if url.lastPathComponent == broken.lastPathComponent {
@@ -72,7 +88,7 @@ struct TranscriptionRunTests {
         _ = try fixture.mediaFile("one.m4a")
         _ = try fixture.mediaFile("two.mov")
         let destination = fixture.root.appending(path: "Destination", directoryHint: .isDirectory)
-        let run = TranscriptionRun(whisper: fixture.whisper, preferences: fixture.preferences)
+        let run = TranscriptionRunController(whisper: fixture.whisper, preferences: fixture.preferences)
         try run.selectFolder(fixture.root)
         var settings: [WhisperSettings] = []
         fixture.whisper.transcribeFile = { [weak run] _, configuration in
@@ -84,7 +100,7 @@ struct TranscriptionRunTests {
         #expect(settings == [WhisperSettings(), WhisperSettings()])
 
         run.languageCode = "ru"
-        let reopened = TranscriptionRun(whisper: fixture.whisper, preferences: fixture.preferences)
+        let reopened = TranscriptionRunController(whisper: fixture.whisper, preferences: fixture.preferences)
         #expect(reopened.languageCode == "ru")
         try reopened.selectFolder(fixture.root)
         reopened.model = .small
@@ -96,19 +112,24 @@ struct TranscriptionRunTests {
             return "Другой текст\n"
         }
         await reopened.start()
-        #expect(reopened.resultFolder == destination)
+        #expect(reopened.lastRunOutputFolder == destination)
         #expect(settings.suffix(2) == [WhisperSettings(languageCode: "ru", model: .small),
                                       WhisperSettings(languageCode: "ru", model: .small)])
         #expect(try fixture.read("Destination/one.txt") == "Другой текст\n")
         #expect(try fixture.read("Destination/two.txt") == "Другой текст\n")
 
+        reopened.languageCode = "yue"
+        #expect(!reopened.canStart)
+        reopened.model = .turbo
+        #expect(reopened.canStart)
+
         reopened.languageCode = nil
-        let reset = TranscriptionRun(whisper: fixture.whisper, preferences: fixture.preferences)
+        let reset = TranscriptionRunController(whisper: fixture.whisper, preferences: fixture.preferences)
         #expect(reset.languageCode == nil)
     }
 
-    @Test(arguments: [(true, false), (false, true), (true, true)])
-    func selectedExportsUseTheSameSuccessfulTranscriptsInNaturalOrder(mode: (perFile: Bool, combined: Bool)) async throws {
+    @Test(arguments: [ExportOptions.perFile, .combined, [.perFile, .combined]])
+    func selectedExportsUseTheSameSuccessfulTranscriptsInNaturalOrder(mode: ExportOptions) async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         for filename in ["10.mp4", "3.m4a", "2.mp4"] { _ = try fixture.mediaFile(filename) }
@@ -122,38 +143,35 @@ struct TranscriptionRunTests {
             if filename == "3.m4a" { throw CocoaError(.fileReadCorruptFile) }
             return filename == "2.mp4" ? "Второй\n" : "Десятый\n"
         }
-        let run = TranscriptionRun(whisper: fixture.whisper, preferences: fixture.preferences)
+        let run = TranscriptionRunController(whisper: fixture.whisper, preferences: fixture.preferences)
         try run.selectFolder(fixture.root)
         #expect(run.exports == .perFile)
         run.exports = []
         #expect(!run.canStart)
-        if mode.perFile { run.exports.insert(.perFile) }
-        if mode.combined { run.exports.insert(.combined) }
+        run.exports = mode
         await run.start()
 
         #expect(attempts == ["2.mp4", "3.m4a", "10.mp4"])
         #expect(run.phase == .finished)
         #expect(run.completedCount == 2)
         #expect(try fixture.read("Transcripts/Расшифровки.txt") == "Старый текст\n")
-        #expect(fixture.exists("Transcripts/2.txt") == mode.perFile)
-        #expect(fixture.exists("Transcripts/10.txt") == mode.perFile)
+        #expect(fixture.exists("Transcripts/2.txt") == mode.contains(.perFile))
+        #expect(fixture.exists("Transcripts/10.txt") == mode.contains(.perFile))
         #expect(!fixture.exists("Transcripts/3.txt"))
-        #expect(fixture.exists("Transcripts/Расшифровки (2).txt") == mode.combined)
-        if mode.combined {
+        #expect(fixture.exists("Transcripts/Расшифровки (2).txt") == mode.contains(.combined))
+        if mode.contains(.combined) {
             #expect(try fixture.read("Transcripts/Расшифровки (2).txt") == "2.mp4\n\nВторой\n\n10.mp4\n\nДесятый\n")
         }
     }
 
-    @Test(arguments: [(true, false), (false, true), (true, true)])
-    func stoppingKeepsOnlyFinishedTranscriptsInTheSelectedExports(mode: (perFile: Bool, combined: Bool)) async throws {
+    @Test(arguments: [ExportOptions.perFile, .combined, [.perFile, .combined]])
+    func stoppingKeepsOnlyFinishedTranscriptsInTheSelectedExports(mode: ExportOptions) async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         for filename in ["2.mp4", "10.m4a", "12.wav", "15.mov"] { _ = try fixture.mediaFile(filename) }
-        let run = TranscriptionRun(whisper: fixture.whisper, preferences: fixture.preferences)
+        let run = TranscriptionRunController(whisper: fixture.whisper, preferences: fixture.preferences)
         try run.selectFolder(fixture.root)
-        run.exports = []
-        if mode.perFile { run.exports.insert(.perFile) }
-        if mode.combined { run.exports.insert(.combined) }
+        run.exports = mode
         var attempts: [String] = []
         fixture.whisper.transcribeFile = { [weak run] url, _ in
             let filename = url.lastPathComponent
@@ -174,12 +192,12 @@ struct TranscriptionRunTests {
         #expect(run.currentFile == nil)
         #expect(run.issues.isEmpty)
         #expect(attempts == ["2.mp4", "10.m4a", "12.wav"])
-        #expect(fixture.exists("Transcripts/2.txt") == mode.perFile)
-        #expect(fixture.exists("Transcripts/10.txt") == mode.perFile)
+        #expect(fixture.exists("Transcripts/2.txt") == mode.contains(.perFile))
+        #expect(fixture.exists("Transcripts/10.txt") == mode.contains(.perFile))
         #expect(!fixture.exists("Transcripts/12.txt"))
         #expect(!fixture.exists("Transcripts/Расшифровки.txt"))
-        #expect(fixture.exists("Transcripts/Расшифровки (частичный).txt") == mode.combined)
-        if mode.combined {
+        #expect(fixture.exists("Transcripts/Расшифровки (частичный).txt") == mode.contains(.combined))
+        if mode.contains(.combined) {
             #expect(try fixture.read("Transcripts/Расшифровки (частичный).txt")
                     == "2.mp4\n\n2.mp4 готов\n\n10.m4a\n\n10.m4a готов\n")
         }
